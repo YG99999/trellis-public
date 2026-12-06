@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# The one command for format, lint, types, and tests. Stack steps live in scripts/check.steps.
+#
+#   scripts/check                 fast: steps whose paths changed since the merge base
+#   scripts/check --all           every step in full mode on every tracked file (what CI runs)
+#   scripts/check --base <ref>    compare against the merge base with <ref>
+#   scripts/check --report        after pushing: run --all here and post the result to GitHub as the
+#                                 local-check status of HEAD, so CI can skip the hosted run
+#   scripts/check --needs-ci      exit 0 when changes need the full CI run, 1 when they are inert
+#   scripts/check --list          print the steps and exit
+#   scripts/check help
+#
+# The fence steps (garden-lint, guard, and the fence's own tests) are built in here, so editing
+# check.steps cannot turn them off.
+# Env: CHECK_STEP_TIMEOUT (seconds per step; default 120 fast, 900 with --all), CHECK_SLOW_SECONDS
+# (warn above, default 60).
+set -uo pipefail
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "check: not in a git repo" >&2; exit 2; }
+cd "$root" || exit 2
+g() { git -c core.quotePath=false "$@"; }
+
+mode=changed
+base_ref=""
+action=run
+report=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --all) mode=all ;;
+    --base)
+      [ -n "${2:-}" ] || { echo "check: --base needs a ref" >&2; exit 2; }
+      git rev-parse --verify -q "$2^{commit}" >/dev/null || { echo "check: --base $2 is not a commit" >&2; exit 2; }
+      base_ref="$2"; shift ;;
+    --needs-ci) action=needs-ci ;;
+    --report) report=true; mode=all ;;
+    --list) action=list ;;
+    help|-h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "check: unknown argument $1 (try: scripts/check help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+steps_file="scripts/check.steps"
+[ -f "$steps_file" ] || { echo "check: $steps_file is missing" >&2; exit 2; }
+
+trim() { sed 's/^[[:space:]]*//;s/[[:space:]]*$//' <<<"$1"; }
+
+rows="$(mktemp)"
+changed_list="$(mktemp)"
+trap 'rm -f "$rows" "$changed_list"' EXIT
+
+# Rows: name, regex, fast command, full command. The fence steps come first and are not
+# configurable. Fields in check.steps are split on " | ", so regexes like (ts|tsx) survive.
+inert='^docs/|\.md$|^LICENSE$|^\.agent-budget$'
+{
+  printf '%s\t%s\t%s\t%s\n' garden-lint '.*' 'python3 scripts/garden-lint {files}' 'python3 scripts/garden-lint'
+  printf '%s\t%s\t%s\t%s\n' guard '.*' 'python3 scripts/guard' 'python3 scripts/guard'
+  printf '%s\t%s\t%s\t%s\n' fence-tests '^scripts/(garden-lint|garden-due|sweep|[a-z_]+_test\.py|guard)$' \
+    "python3 -B -m unittest discover -s scripts -p '*_test.py'" "python3 -B -m unittest discover -s scripts -p '*_test.py'"
+} >"$rows"
+bad=0
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    ''|\#*) continue ;;
+    '@inert'*)
+      inert="$(trim "${line#@inert}")"
+      if [ -z "$inert" ] || { grep -E -- "$inert" </dev/null >/dev/null 2>&1; [ $? -eq 2 ]; }; then
+        echo "check: @inert needs a valid, non-empty regex" >&2; bad=1
+      fi
+      continue ;;
+    *" | "*" | "*" | "*" | "*) echo "check: too many ' | ' fields in $steps_file: $line" >&2; bad=1; continue ;;
+    *" | "*" | "*) ;;
+    *) echo "check: bad line in $steps_file (need 'name | regex | command [| full command]'): $line" >&2; bad=1; continue ;;
+  esac
+  name="$(trim "${line%% | *}")"; rest="${line#* | }"
+  regex="$(trim "${rest%% | *}")"; rest="${rest#* | }"
+  if [[ "$rest" == *" | "* ]]; then fast="$(trim "${rest%% | *}")"; full="$(trim "${rest#* | }")"
+  else fast="$(trim "$rest")"; full="$fast"; fi
+  if [ -z "$name" ] || [ -z "$regex" ] || [ -z "$fast" ] || [ -z "$full" ] || [[ "$full" == *" | "* ]]; then
+    echo "check: step needs a name, a regex, and one or two commands: $line" >&2; bad=1; continue
+  fi
+  grep -E -- "$regex" </dev/null >/dev/null 2>&1; [ $? -eq 2 ] && { echo "check: invalid regex in step '$name': $regex" >&2; bad=1; continue; }
+  case "$name" in garden-lint|guard|fence-tests) echo "check: '$name' is a built-in step; pick another name" >&2; bad=1; continue ;; esac
+  printf '%s\t%s\t%s\t%s\n' "$name" "$regex" "$fast" "$full" >>"$rows"
+done <"$steps_file"
+[ $bad -eq 0 ] || exit 2
+
+if [ "$action" = list ]; then
+  awk -F'\t' '{ printf "%-14s %-30s %s\n", $1, $2, $3; if ($4 != $3) printf "%-14s %-30s %s\n", "", "(--all)", $4 }' "$rows"
+  echo "inert (docs-only) paths: $inert"
+  exit 0
+fi
+
+has_commits() { git rev-parse --verify -q HEAD >/dev/null; }
+
+resolve_base() {
+  has_commits || return 1
+  if [ -n "$base_ref" ]; then
+    git rev-parse --verify -q "$base_ref^{commit}" >/dev/null || { echo "check: --base $base_ref is not a commit" >&2; exit 2; }
+    git merge-base HEAD "$base_ref" 2>/dev/null || git rev-parse "$base_ref"
+    return
+  fi
+  for ref in origin/HEAD origin/main origin/master main master; do
+    if git rev-parse --verify -q "$ref" >/dev/null; then
+      mb="$(git merge-base HEAD "$ref" 2>/dev/null)" || continue
+      # On the default branch itself, compare against the last commit.
+      if [ "$mb" = "$(git rev-parse HEAD)" ]; then
+        git rev-parse -q --verify HEAD^ 2>/dev/null || echo "$mb"
+      else
+        echo "$mb"
+      fi
+      return
+    fi
+  done
+  git rev-parse HEAD
+}
+
+tmp="${root}/.t3/check"
+mkdir -p "$tmp"
+
+head_sha="$(git rev-parse -q --verify HEAD || true)"
+clean_tree=false
+[ -n "$head_sha" ] && [ -z "$(git status --porcelain)" ] && clean_tree=true
+# A full pass is recorded against the content it checked (a git tree id of the working tree,
+# untracked files included), so committing exactly that content afterwards reuses it.
+work_tree_id() {
+  # Seeded from the staged content, so tracked files that match .gitignore are kept, but not from the
+  # index's flags (assume-unchanged would hide edits). A sparse checkout leaves files unchecked, so
+  # its passes are never recorded.
+  [ "$(git config --bool core.sparseCheckout)" = true ] && return 0
+  local index staged; index="$(mktemp -u)"
+  staged="$(git write-tree 2>/dev/null)" && GIT_INDEX_FILE="$index" git read-tree "$staged" \
+    && GIT_INDEX_FILE="$index" git add -A >/dev/null 2>&1 && GIT_INDEX_FILE="$index" git write-tree
+  rm -f "$index"
+}
+head_tree="$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null || true)"
+if $report; then
+  $clean_tree || { echo "check: --report describes a commit, so it needs a clean tree. Commit first." >&2; exit 2; }
+  [ "$(git config --bool core.sparseCheckout)" = true ] && { echo "check: --report needs every file on disk; disable sparse checkout first." >&2; exit 2; }
+  command -v gh >/dev/null || { echo "check: --report needs the gh CLI" >&2; exit 2; }
+  # A --all pass already recorded for this exact clean commit is reused.
+  if [ "$(cat "$tmp/all-pass" 2>/dev/null)" = "$head_tree" ]; then
+    gh api -X POST "repos/{owner}/{repo}/statuses/$head_sha" -f state=success -f context=local-check \
+      -f description="scripts/check --all passed locally" >/dev/null \
+      && { echo "check: reported success for $head_sha (from the last --all pass)"; exit 0; } \
+      || { echo "check: could not report. Is $head_sha pushed?" >&2; exit 2; }
+  fi
+fi
+
+list_all() { g ls-files && g ls-files --others --exclude-standard; }
+if [ "$mode" = all ]; then
+  list_all >"$changed_list" || { echo "check: git could not list files" >&2; exit 2; }
+  base=""
+  if [ -n "$base_ref" ] && has_commits; then base="$(git rev-parse "$base_ref" 2>/dev/null || true)"; fi
+elif base="$(resolve_base)" || { [ $? -eq 2 ] && exit 2; false; }; then
+  { g diff --no-renames --name-only "$base" && g ls-files --others --exclude-standard; } >"$changed_list" \
+    || { echo "check: git could not list changes" >&2; exit 2; }
+else
+  base=""
+  list_all >"$changed_list" || { echo "check: git could not list files" >&2; exit 2; }
+fi
+sort -u -o "$changed_list" "$changed_list"
+export CHECK_BASE="$base" CHECK_MODE="$mode"
+
+if [ "$action" = needs-ci ]; then
+  # Inert changes skip the full CI run. AGENTS.md and skills still need the guard.
+  if grep -vqE -- "$inert" "$changed_list" || grep -qE '^AGENTS\.md$|^\.agents/' "$changed_list"; then
+    exit 0
+  fi
+  exit 1
+fi
+
+# A full pass recorded for this exact clean commit covers the fast check too.
+if ! $report && [ "$mode" = changed ] && [ "$action" = run ] && $clean_tree \
+  && [ "$(cat "$tmp/all-pass" 2>/dev/null)" = "$head_tree" ]; then
+  python3 scripts/guard || exit 1
+  echo "check: scripts/check --all already passed for this commit"
+  exit 0
+fi
+if [ ! -s "$changed_list" ]; then
+  echo "check: no changes to check"
+  exit 0
+fi
+
+# A rerun on exactly the same inputs as the last passing run reuses its result. The key covers
+# the steps, this script, the base, and each changed file's content and mode.
+cache_key=""
+if [ "$mode" = changed ]; then
+  cache_key="$(
+    {
+      cat "$steps_file" "$0"
+      echo "base:$base"
+      while IFS= read -r f; do
+        if [ -f "$f" ]; then
+          printf '%s %s %s\n' "$f" "$(git hash-object "$f")" "$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")"
+        else
+          printf '%s deleted\n' "$f"
+        fi
+      done <"$changed_list"
+    } | git hash-object --stdin
+  )"
+  if [ -f "$tmp/last-pass" ] && [ "$(cat "$tmp/last-pass")" = "$cache_key" ]; then
+    # The guard is instant and covers state outside the files (hooks, links), so it always runs.
+    python3 scripts/guard || exit 1
+    echo "check: unchanged since the last passing run"
+    exit 0
+  fi
+fi
+
+# The fast check stays fast the way Theo keeps his: a fast step over 2 minutes fails. Heavy suites
+# belong in a step's --all command.
+if [ "$mode" = all ]; then timeout_s="${CHECK_STEP_TIMEOUT:-900}"; else timeout_s="${CHECK_STEP_TIMEOUT:-120}"; fi
+checked_tree=""
+[ "$mode" = all ] && checked_tree="$(work_tree_id)"
+# A full pass still covers content that differs from it only in inert (docs) paths: --all then
+# reruns the fence steps and only the stack steps that match the changed docs. A docs fix after a
+# review should not cost the whole suite again.
+fence_only=false
+delta_list="$tmp/docs-delta"
+last_all="$(cat "$tmp/all-pass" 2>/dev/null || true)"
+if [ -n "$checked_tree" ] && [ -n "$last_all" ] && [ "$last_all" != "$checked_tree" ]; then
+  if delta="$(g diff --no-renames --name-only "$last_all" "$checked_tree" 2>/dev/null)" && [ -n "$delta" ] \
+    && ! grep -vqE -- "$inert" <<<"$delta"; then
+    fence_only=true
+    printf '%s\n' "$delta" >"$delta_list"
+    echo "check: only docs changed since the last full pass, so only steps covering them run"
+  fi
+fi
+slow_s="${CHECK_SLOW_SECONDS:-60}"
+start_all=$SECONDS
+failed=0
+ran=0
+
+with_files() {
+  # Replaces {files} with the matching files that exist. Fails when none do.
+  local cmd="$1" matched="$2" quoted="" f
+  [[ "$cmd" == *"{files}"* ]] || { printf '%s' "$cmd"; return 0; }
+  while IFS= read -r f; do [ -f "$f" ] && quoted+="$(printf '%q' "$f") "; done <<<"$matched"
+  [ -n "$quoted" ] || return 1
+  printf '%s' "${cmd//\{files\}/$quoted}"
+}
+
+while IFS=$'\t' read -r name regex fast full; do
+  matched="$(grep -E -- "$regex" "$changed_list" || true)"
+  [ -n "$matched" ] || continue
+  if $fence_only; then
+    case "$name" in garden-lint|guard|fence-tests) ;; *) grep -qE -- "$regex" "$delta_list" || continue ;; esac  # still gets every matching file
+  fi
+  if [ "$mode" = all ]; then cmd="$full"; else cmd="$fast"; fi
+  [ "$cmd" = "-" ] && continue  # a fast command of "-" means the step runs only with --all
+  cmd="$(with_files "$cmd" "$matched")" || continue
+  ran=$((ran + 1))
+  log="$tmp/$name.log"
+  start=$SECONDS
+  timeout "$timeout_s" bash -c "$cmd" >"$log" 2>&1 </dev/null
+  rc=$?
+  took=$((SECONDS - start))
+  if [ $rc -eq 0 ]; then
+    printf 'pass    %-14s %ss\n' "$name" "$took"
+    grep -E '^(warning:|::warning::)' "$log" | sed 's/^::warning::/warning: /; s/^/  | /' || true
+  else
+    failed=1
+    if [ $rc -eq 124 ]; then
+      printf 'TIMEOUT %-14s %ss (limit %ss)\n' "$name" "$took" "$timeout_s"
+      [ "$mode" = changed ] && echo "  The fast check must stay fast. Make this step faster, or give it a lighter fast command and keep the heavy one for --all. That is ordinary work, no approval needed."
+    else printf 'FAIL    %-14s %ss\n' "$name" "$took"; fi
+    tail -n 60 "$log" | sed 's/^/  | /'
+    echo "  full log: $log"
+  fi
+done <"$rows"
+
+total=$((SECONDS - start_all))
+if ! grep -vE '^[[:space:]]*(#|$|@)' "$steps_file" | grep -q .; then
+  echo "note: no stack steps yet. When this repo gets real code, run the stack-setup skill."
+fi
+echo "check: $ran steps, ${total}s ($mode)"
+if [ "$total" -gt "$slow_s" ] && [ "$mode" = changed ]; then
+  echo "warning: the fast check took ${total}s (over ${slow_s}s). Slow checks are a weed: make it fast again."
+fi
+
+if [ $failed -eq 0 ] && [ -n "$cache_key" ]; then echo "$cache_key" >"$tmp/last-pass"; fi
+if [ $failed -eq 0 ] && [ "$mode" = all ] && [ -n "$checked_tree" ]; then echo "$checked_tree" >"$tmp/all-pass"; fi
+if $report; then
+  state=success; word=passed
+  [ $failed -eq 0 ] || { state=failure; word=failed; }
+  if gh api -X POST "repos/{owner}/{repo}/statuses/$head_sha" -f state="$state" -f context=local-check \
+    -f description="scripts/check --all $word locally" >/dev/null; then
+    echo "check: reported $state for $head_sha"
+  else
+    echo "check: could not report. Is $head_sha pushed?" >&2
+  fi
+fi
+exit $failed

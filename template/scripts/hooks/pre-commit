@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fast: lints the staged content of staged files. The full fence runs in pre-push (scripts/check).
+root="$(git rev-parse --show-toplevel)" || exit 0
+cd "$root" || exit 0
+python3 scripts/garden-lint --staged || { echo "pre-commit: fix the findings above (never --no-verify)."; exit 1; }

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""garden-lint: language-neutral lint rules that keep the garden fence up.
+
+  python3 scripts/garden-lint [files...]     lint the given files (all tracked files when none)
+  python3 scripts/garden-lint --staged       lint the staged content of staged files (pre-commit)
+  python3 scripts/garden-lint help
+
+Rules (specs in .agents/skills/stack-setup/references/lint-specs.md):
+  require-suppression-reason  a lint/type suppression states why: "-- <why>" on the line,
+                              reason = "..." (Rust), or a "reason:" comment on the line above
+  no-unreasoned-skip          a skipped test has "quarantine: #<issue> <why>" on or above its line
+  no-focused-test             .only / fit / fdescribe never land
+  doc-size                    a doc under docs/ stays under 20 KB: split it by area or cut it
+  area-map                    with an "## Areas" table in AGENTS.md, every app, package, skill, doc,
+                              tools/ and scripts/ entry, and every other top-level folder is on a row
+                              (a command and its tools/ file share a name). Not checked with --staged.
+
+Paths in .garden-lint-ignore (one glob per line) are skipped, as are Markdown and text files (but for
+doc-size).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SUPPRESSION = re.compile(
+    r"(eslint-disable|oxlint-disable|biome-ignore|deno-lint-ignore|@ts-ignore|@ts-expect-error|@ts-nocheck"
+    r"|#\s*noqa\b|#\s*type:\s*ignore|#\s*pyright:\s*ignore|#\s*pylint:\s*disable|#\s*mypy:\s*ignore"
+    r"|#!?\[(allow|expect)\(|//\s*nolint\b|\bNOLINT(NEXTLINE)?\b|rubocop:disable|swiftlint:disable"
+    r"|@SuppressWarnings|istanbul ignore|c8 ignore|v8 ignore|@phpstan-ignore|@psalm-suppress)"
+)
+REASON_INLINE = re.compile(r"\s--\s+\S|reason\s*=\s*\"[^\"]+\"")
+BIOME_REASON = re.compile(r"biome-ignore\S*\s+[^:\s]+:\s*\S")
+REASON_ABOVE = re.compile(r"reason:\s*\S", re.IGNORECASE)
+
+SKIP = re.compile(
+    r"(\b(it|test|describe|suite|context)\.skip\b|(?<![\w.])x(it|describe|test)\s*\("
+    r"|@pytest\.mark\.skip|\bpytest\.skip\(|@unittest\.skip|#\[ignore\b|\bt\.Skip(Now|f)?\()"
+)
+# test.skip(<condition>, "<reason>"): a runtime guard for a missing environment, with its reason.
+CONDITIONAL_SKIP = re.compile(r"\b(test|it|describe)\.skip\(\s*[^\s'\"`)][^,]*,\s*['\"`]\s*\S")
+QUARANTINE = re.compile(r"quarantine:\s*(#\d+|https?://\S+)\s+\S")
+
+FOCUS_ANYWHERE = re.compile(r"\b(it|test|describe|context|suite)(\.\w+)*\.only\b")
+FOCUS_TEST_FILES = re.compile(r"(?<![\w.])f(it|describe)\s*\(\s*['\"`]")
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|spec|specs)/|\.(test|spec)\.[\w]+$|_test\.\w+$|(^|/)test_\w+\.py$"
+)
+
+DOC_FILE = re.compile(r"\.mdx?$")
+BACKTICK = re.compile(r"`([^`\n]+)`")
+DOC_MAX_BYTES = 20_000
+
+DEFAULT_IGNORE = [
+    "scripts/garden-lint",
+    "scripts/garden_lint_test.py",
+    "*.md",
+    "*.mdx",
+    "*.txt",
+    ".repos/*",
+    "vendor/*",
+    "node_modules/*",
+    "*/node_modules/*",
+    "dist/*",
+    "build/*",
+    "target/*",
+    "*.min.js",
+    "*.lock",
+    "*-lock.json",
+    "*-lock.yaml",
+]
+
+
+def load_ignores(root: Path) -> list[str]:
+    patterns = list(DEFAULT_IGNORE)
+    path = root / ".garden-lint-ignore"
+    if path.exists():
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                patterns.append(line)
+    return patterns
+
+
+def ignored(path: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, p) for p in patterns)
+
+
+def lint_text(path: str, text: str) -> list[tuple[int, str, str]]:
+    """Return (line number, rule, message) for each finding."""
+    findings: list[tuple[int, str, str]] = []
+    lines = text.splitlines()
+    is_test = bool(TEST_PATH.search(path))
+    for i, line in enumerate(lines):
+        above = lines[i - 1] if i > 0 else ""
+        if SUPPRESSION.search(line):
+            has_reason = (
+                REASON_INLINE.search(line)
+                or BIOME_REASON.search(line)
+                or REASON_ABOVE.search(above)
+            )
+            if not has_reason:
+                findings.append(
+                    (i + 1, "require-suppression-reason",
+                     'suppression without a reason: add "-- <why>" or a "reason:" comment above')
+                )
+        if SKIP.search(line) and not (QUARANTINE.search(line) or QUARANTINE.search(above) or CONDITIONAL_SKIP.search(line)):
+            findings.append(
+                (i + 1, "no-unreasoned-skip",
+                 'skipped test without "quarantine: #<issue> <why>" on or above the line')
+            )
+        if FOCUS_ANYWHERE.search(line) or (is_test and FOCUS_TEST_FILES.search(line)):
+            findings.append((i + 1, "no-focused-test", "focused test (.only, fit, fdescribe) never lands"))
+    return findings
+
+
+def doc_bytes(root: Path, rel: str, staged: bool) -> int:
+    """The file's size, without reading it, so the text reader's own cutoff can't hide a huge doc."""
+    if staged:
+        out = subprocess.run(["git", "cat-file", "-s", f":{rel}"], cwd=root, capture_output=True, text=True)
+        return int(out.stdout) if out.returncode == 0 else 0
+    path = root / rel
+    return path.stat().st_size if path.is_file() else 0
+
+
+def area_rows(agents_md: str) -> dict[str, list[str]]:
+    """Each area's name and the repo paths its row of the AGENTS.md "## Areas" table names."""
+    rows: dict[str, list[str]] = {}
+    inside = False
+    for line in agents_md.splitlines():
+        if line.startswith("## "):
+            inside = line.strip() == "## Areas"
+        elif inside and line.startswith("|") and not line.startswith("|-"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            name = cells[0].split(":")[0].strip()
+            if name and name != "Area":
+                rows[name] = [p for c in cells[1:] for m in BACKTICK.finditer(c) if "/" in (p := m.group(1).split()[0]) or "." in p]
+    return rows
+
+
+def stem(name: str) -> str:
+    """scripts/garden_due_test.py and scripts/garden-due share the stem garden-due."""
+    return re.sub(r"_test$", "", name.split(".")[0]).replace("_", "-")
+
+
+def area_unit(path: str) -> str | None:
+    """The unit of the repo a tracked file belongs to, for the area map."""
+    parts = path.split("/")
+    if parts[0] in ("apps", "packages") and len(parts) > 2:
+        return "/".join(parts[:2])
+    if parts[0] in ("tools", "scripts") and len(parts) > 1:
+        return "/".join(parts[:2])
+    if parts[:2] == [".agents", "skills"] and len(parts) > 3:
+        return "/".join(parts[:3])
+    if parts[0] == "docs":
+        return path if DOC_FILE.search(path) and path != "docs/README.md" else None
+    if len(parts) > 1 and not parts[0].startswith(".") and parts[0] not in ("apps", "packages"):
+        return parts[0]
+    return None
+
+
+def on_map(unit: str, paths: list[str]) -> bool:
+    if unit.startswith(("tools/", "scripts/")):
+        want = stem(unit.split("/")[1])
+        have = {stem(p.split("/")[1]) for p in paths if p.startswith(("tools/", "scripts/")) and "/" in p.rstrip("/")}
+        return any(want == h or want.startswith(h + "-") for h in have)
+    return any(p.rstrip("/") == unit or p.startswith(unit + "/") for p in paths)
+
+
+def lint_areas(agents_md: str, tracked: list[str]) -> list[tuple[int, str, str]]:
+    """area-map findings, at the "## Areas" line of AGENTS.md; none when it has no Areas table."""
+    rows = area_rows(agents_md)
+    if not rows:
+        return []
+    line_no = [l.strip() for l in agents_md.splitlines()].index("## Areas") + 1
+    paths = [p for ps in rows.values() for p in ps]
+    units = sorted({u for u in map(area_unit, tracked) if u})
+    return [(line_no, "area-map", f"{u} is on no row: add it to its area's row, or a new area") for u in units if not on_map(u, paths)]
+
+
+def git_paths(root: Path, *args: str) -> list[str]:
+    out = subprocess.run(["git", *args, "-z"], cwd=root, capture_output=True, text=True, check=False)
+    if out.returncode != 0:
+        raise SystemExit(f"garden-lint: git {' '.join(args)} failed: {out.stderr.strip()}")
+    return [p for p in out.stdout.split("\0") if p]
+
+
+def read_text(root: Path, rel: str, staged: bool) -> str | None:
+    if staged:
+        out = subprocess.run(["git", "show", f":{rel}"], cwd=root, capture_output=True, check=False)
+        data = out.stdout if out.returncode == 0 else None
+    else:
+        path = root / rel
+        data = path.read_bytes() if path.is_file() else None
+    if data is None or len(data) > 2_000_000:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    root = Path(
+        subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip() or "."
+    )
+    patterns = load_ignores(root)
+    staged = bool(argv) and argv[0] == "--staged"
+    if staged:
+        files = git_paths(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR")
+    else:
+        files = argv or git_paths(root, "ls-files")
+    count = 0
+    agents_md = root / "AGENTS.md"
+    if not staged and agents_md.is_file():
+        for line_no, rule, message in lint_areas(agents_md.read_text(), git_paths(root, "ls-files", "--cached", "--others", "--exclude-standard")):
+            print(f"AGENTS.md:{line_no}: {rule}: {message}")
+            count += 1
+    for name in files:
+        rel = str(Path(name).resolve().relative_to(root.resolve())) if Path(name).is_absolute() else name
+        if rel.startswith("docs/") and DOC_FILE.search(rel) and doc_bytes(root, rel, staged) > DOC_MAX_BYTES:
+            print(f"{rel}:1: doc-size: over {DOC_MAX_BYTES // 1000} KB: split it by area or cut what the code says")
+            count += 1
+        if ignored(rel, patterns):
+            continue
+        text = read_text(root, rel, staged)
+        if text is None:
+            continue
+        for line_no, rule, message in lint_text(rel, text):
+            print(f"{rel}:{line_no}: {rule}: {message}")
+            count += 1
+    if count:
+        print(f"garden-lint: {count} finding(s). Specs: .agents/skills/stack-setup/references/lint-specs.md")
+    return 1 if count else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

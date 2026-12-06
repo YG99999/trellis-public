@@ -1,0 +1,9 @@
+# Stack steps for scripts/check, fastest first. One per line, fields split on " | ":
+#   <name> | <path regex> | <fast command> [| <full command for --all>]
+# A step runs when a changed path matches the extended regex (.* means always).
+# {files} becomes the matching files. Without a full command, --all reuses the fast one.
+# A fast command of "-" runs the step only with --all (for heavy suites like browser tests).
+# The fence steps (garden-lint, guard) are built into scripts/check. See the stack-setup skill.
+#
+# Paths whose changes alone skip the full CI run. Narrow it if docs are part of the product.
+@inert ^docs/|\.md$|^LICENSE$|^\.agent-budget$

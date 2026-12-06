@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Prints, in one call, what agents otherwise go searching for: branch and base, setup state,
+# the check steps, open PRs, and recent merges. Run it before you look for any of these.
+#
+#   scripts/facts           all of the above, and the areas of AGENTS.md "Areas"
+#   scripts/facts <area>    one area: its docs' outlines, its code, its open PRs and recent merges
+#   scripts/facts help
+set -uo pipefail
+
+case "${1:-}" in help|-h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+root="$(git rev-parse --show-toplevel)" || exit 2
+cd "$root" || exit 2
+
+# Prints one area, or with no name the areas' names, from the AGENTS.md table garden-lint checks.
+area() {
+  python3 -B - "$@" <<'PY'
+import importlib.machinery, importlib.util, json, subprocess, sys
+loader = importlib.machinery.SourceFileLoader("garden_lint", "scripts/garden-lint")
+gl = importlib.util.module_from_spec(importlib.util.spec_from_loader("garden_lint", loader))
+loader.exec_module(gl)
+rows = gl.area_rows(open("AGENTS.md").read())
+if len(sys.argv) < 2:
+    print(", ".join(rows) + "  (scripts/facts <area> for one)" if rows else "(none yet)")
+    sys.exit(0)
+name = sys.argv[1]
+if name not in rows:
+    print(f"facts: no area '{name}'. Areas: {', '.join(rows)}", file=sys.stderr)
+    sys.exit(2)
+paths = rows[name]
+print(f"## {name}")
+for p in paths:
+    if p.endswith(".md"):
+        heads = [l.lstrip("# ").strip() for l in open(p) if l.startswith("## ")]
+        print(f"{p}: {'; '.join(heads)}")
+    elif p.startswith(".agents/skills/"):
+        desc = next((l.split(":", 1)[1].strip() for l in open(p.rstrip("/") + "/SKILL.md") if l.startswith("description:")), "")
+        print(f"{p}: {desc[:160]}")
+print("code: " + " ".join(p for p in paths if not p.endswith(".md") and not p.startswith(".agents/")))
+print(f"\n## open PRs touching {name}")
+try:
+    out = subprocess.run(["gh", "pr", "list", "--limit", "40", "--json", "number,title,files"], capture_output=True, text=True, timeout=30)
+    if out.returncode:
+        raise RuntimeError(out.stderr)
+    prs = json.loads(out.stdout)
+    # A command, its tools/ file and its test share a stem, as in garden-lint's area map.
+    stems = {gl.stem(p.split("/")[1]) for p in paths if p.startswith(("tools/", "scripts/")) and p.count("/") == 1}
+    def hit(f):
+        st = gl.stem(f.split("/")[1]) if f.startswith(("tools/", "scripts/")) and f.count("/") == 1 else None
+        if st and any(st == s or st.startswith(s + "-") for s in stems):
+            return True
+        return any(f == p.rstrip("/") or f.startswith(p.rstrip("/") + "/") for p in paths)
+    hits = [pr for pr in prs if any(hit(f["path"]) for f in pr["files"])]
+    print("\n".join(f"#{pr['number']} {pr['title']}" for pr in hits) or "(none)")
+except Exception:
+    print("(gh unavailable)")
+print(f"\n## recent merges touching {name}")
+main = "origin/HEAD" if subprocess.run(["git", "rev-parse", "-q", "--verify", "origin/HEAD"], capture_output=True).returncode == 0 else "HEAD"
+log = subprocess.run(["git", "log", "--oneline", "-12", main, "--", *[p.rstrip("/") for p in paths]], capture_output=True, text=True).stdout
+print(log.strip() or "(none)")
+PY
+}
+
+if [ -n "${1:-}" ]; then area "$1"; exit; fi
+
+echo "## repo"
+echo "root: $root"
+if git rev-parse --verify -q HEAD >/dev/null; then
+  echo "branch: $(git branch --show-current) at $(git rev-parse --short HEAD)"
+else
+  echo "branch: $(git branch --show-current) (no commits yet)"
+fi
+echo "remote: $(git remote get-url origin 2>/dev/null || echo none)"
+dirty="$(git status --porcelain | wc -l | tr -d ' ')"
+echo "uncommitted files: $dirty"
+if git rev-parse --verify -q origin/HEAD >/dev/null; then
+  echo "ahead/behind origin default: $(git rev-list --left-right --count HEAD...origin/HEAD | tr '\t' '/')"
+fi
+
+echo
+echo "## setup state (from AGENTS.md)"
+sed -n '/^## Setup state/,/^## /p' AGENTS.md | grep -E '^- stack:' || echo "(missing)"
+if [ -f .t3/setup-running ]; then
+  pid="$(cat .t3/setup-running 2>/dev/null)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "worktree setup: running as PID $pid (wait for it)";
+  else echo "worktree setup: STALE marker (PID $pid is gone). Run scripts/setup"; fi
+elif [ -f .t3/setup-failed ]; then echo "worktree setup: FAILED, see .t3/setup-failed";
+elif [ -f .t3/setup-done ]; then echo "worktree setup: done";
+else echo "worktree setup: never ran here (run scripts/setup)"; fi
+echo "hooks: $( [ "$(git config core.hooksPath)" = scripts/hooks ] && echo installed || echo 'NOT installed (run scripts/setup)')"
+
+echo
+echo "## areas (AGENTS.md)"
+area
+
+echo
+echo "## check steps"
+scripts/check --list
+
+if command -v gh >/dev/null 2>&1 && git remote get-url origin >/dev/null 2>&1; then
+  echo
+  echo "## open PRs"
+  gh pr list --limit 15 --json number,title,headRefName,author --template \
+    '{{range .}}#{{.number}} {{.title}} ({{.headRefName}}, {{.author.login}}){{"\n"}}{{end}}' 2>/dev/null || echo "(gh unavailable)"
+fi
+
+echo
+echo "## recent commits"
+git log --oneline -10 2>/dev/null || echo "(none)"

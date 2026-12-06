@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""guard: keeps the garden fence and the agent docs intact.
+
+  python3 scripts/guard                    check (scripts/check runs this every time)
+  python3 scripts/guard --update-budget    rewrite .agent-budget to the measured sizes
+  python3 scripts/guard help
+
+Checks:
+  fence     the files that make this repo work are present: AGENTS.md, CLAUDE.md -> @AGENTS.md,
+            .claude/skills -> ../.agents/skills, scripts/check still running the fence, the hooks,
+            and CI running scripts/check. Locally, git hooks point at scripts/hooks.
+  budget    .agent-budget equals the measured size of what agents read. Against the base
+            (CHECK_BASE), growth over GROWTH_LIMIT bytes needs the founder. On a pull request in CI
+            that fails unless the PR has the agent-context-increase label; elsewhere it warns.
+  tests     warns when a change adds more than TEST_DELTA_WARN test cases.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+GROWTH_LIMIT = {"agents_md": 500, "skills": 2000}
+TEST_DELTA_WARN = 20
+TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|\.(test|spec)\.\w+$|_test\.\w+$|(^|/)test_\w+\.py$")
+TEST_CASE = re.compile(r"^\s*(?:(?:it|test)(?:\.\w+)*\s*[(<]|def test_|async def test_|#\[test\]|func Test\w*\()")
+
+IN_CI = os.environ.get("CI") == "true"
+
+
+def git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+def root() -> Path:
+    out = git("rev-parse", "--show-toplevel").stdout.strip()
+    return Path(out or ".")
+
+
+def measure(r: Path) -> dict[str, int]:
+    agents = r / "AGENTS.md"
+    skills = r / ".agents" / "skills"
+    size = agents.stat().st_size if agents.exists() else 0
+    total = sum(p.stat().st_size for p in skills.rglob("*") if p.is_file()) if skills.exists() else 0
+    return {"agents_md": size, "skills": total}
+
+
+def check_fence(r: Path, errors: list[str]) -> None:
+    def need(rel: str) -> Path:
+        p = r / rel
+        if not p.exists():
+            errors.append(f"fence: {rel} is missing")
+        return p
+
+    need("AGENTS.md")
+    claude = need("CLAUDE.md")
+    if claude.exists() and claude.read_text().strip() != "@AGENTS.md":
+        errors.append("fence: CLAUDE.md must contain only '@AGENTS.md' so every harness reads one file")
+    link = r / ".claude" / "skills"
+    if not link.is_symlink() or os.readlink(link) != "../.agents/skills":
+        errors.append("fence: .claude/skills must be a symlink to ../.agents/skills")
+    need("scripts/check.steps")
+    check = r / "scripts" / "check"
+    if check.exists():
+        text = "\n".join(l for l in check.read_text().splitlines() if not l.lstrip().startswith("#"))
+        for cmd in ("python3 scripts/garden-lint", "python3 scripts/guard"):
+            if cmd not in text:
+                errors.append(f"fence: scripts/check no longer runs '{cmd}'")
+    for rel in ("scripts/check", "scripts/hooks/pre-commit", "scripts/hooks/pre-push"):
+        p = need(rel)
+        if p.exists() and not os.access(p, os.X_OK):
+            errors.append(f"fence: {rel} is not executable")
+    ci = need(".github/workflows/ci.yml")
+    if ci.exists() and "scripts/check" not in ci.read_text():
+        errors.append("fence: .github/workflows/ci.yml no longer runs scripts/check")
+    if not IN_CI and git("config", "core.hooksPath").stdout.strip() != "scripts/hooks":
+        errors.append("fence: git hooks are not installed here. Run scripts/setup")
+
+
+def check_budget(r: Path, errors: list[str], update: bool) -> None:
+    path = r / ".agent-budget"
+    measured = measure(r)
+    if update:
+        path.write_text(json.dumps(measured, indent=2) + "\n")
+        print(f"guard: .agent-budget updated to {measured}")
+        return
+    try:
+        recorded = json.loads(path.read_text())
+    except (OSError, ValueError):
+        errors.append("budget: .agent-budget is missing or invalid. Run: python3 scripts/guard --update-budget")
+        return
+    if recorded != measured:
+        errors.append(
+            f"budget: .agent-budget says {recorded} but agents read {measured}. "
+            "Run: python3 scripts/guard --update-budget, and name the change in the PR"
+        )
+    base = os.environ.get("CHECK_BASE", "")
+    if not base:
+        return
+    shown = git("show", f"{base}:.agent-budget")
+    if shown.returncode != 0:
+        return
+    try:
+        before = json.loads(shown.stdout)
+    except ValueError:
+        return
+    allowed = os.environ.get("AGENT_CONTEXT_INCREASE") == "true"
+    on_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    for key, limit in GROWTH_LIMIT.items():
+        grown = measured.get(key, 0) - before.get(key, 0)
+        if grown > limit and not allowed:
+            msg = (
+                f"budget: {key} grew by {grown} bytes (limit {limit}). Agents read this on every task. "
+                "Cut the added text, or get the founder's OK (the agent-context-increase label on the PR)"
+            )
+            if on_pr:
+                errors.append(msg)
+            else:
+                print(f"warning: {msg}")
+
+
+def check_test_delta() -> None:
+    base = os.environ.get("CHECK_BASE", "")
+    if not base:
+        return
+    diff = git("diff", "-U0", base).stdout
+    path = None
+    added = removed = 0
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:]
+            path = target[2:] if target.startswith("b/") else None
+            continue
+        if not path or not TEST_FILE.search(path) or line.startswith("---"):
+            continue
+        if line.startswith("+") and TEST_CASE.match(line[1:]):
+            added += 1
+        elif line.startswith("-") and TEST_CASE.match(line[1:]):
+            removed += 1
+    untracked = git("ls-files", "--others", "--exclude-standard").stdout.splitlines()
+    for rel in untracked:
+        if TEST_FILE.search(rel) and Path(rel).is_file():
+            try:
+                added += sum(1 for l in Path(rel).read_text(encoding="utf-8").splitlines() if TEST_CASE.match(l))
+            except (UnicodeDecodeError, OSError):
+                pass
+    net = added - removed
+    if net > TEST_DELTA_WARN:
+        msg = (
+            f"this change adds {net} test cases. Check them against AGENTS.md 'What to test': "
+            "extend existing cases, test at one layer, skip what types guarantee"
+        )
+        print(f"::warning::{msg}" if IN_CI else f"warning: {msg}")
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    r = root()
+    errors: list[str] = []
+    update = "--update-budget" in argv
+    if not update:
+        check_fence(r, errors)
+    check_budget(r, errors, update)
+    if not update:
+        check_test_delta()
+    for e in errors:
+        print(e)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

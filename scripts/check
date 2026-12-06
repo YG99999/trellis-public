@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# trellis's own check: unit tests, shell syntax, skill frontmatter, and a scaffold test that
+# builds a repo from the template and runs its fence.
+#
+#   scripts/check
+#   scripts/check help
+set -uo pipefail
+case "${1:-}" in help|-h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root" || exit 2
+failed=0
+step() {
+  local name="$1"; shift
+  local out
+  if out="$("$@" 2>&1)"; then printf 'pass  %s\n' "$name"; else
+    failed=1; printf 'FAIL  %s\n' "$name"; printf '%s\n' "$out" | tail -n 40 | sed 's/^/  | /'; fi
+}
+
+shell_syntax() {
+  local f rc=0
+  for f in install.sh new-repo.sh scripts/check scripts/test-scaffold template/scripts/check \
+    template/scripts/setup template/scripts/facts template/scripts/hooks/*; do
+    bash -n "$f" || rc=1
+  done
+  if command -v shellcheck >/dev/null; then
+    shellcheck -S warning install.sh new-repo.sh template/scripts/check template/scripts/setup \
+      template/scripts/facts template/scripts/hooks/* || rc=1
+  fi
+  return $rc
+}
+
+frontmatter() {
+  python3 -I - "$root" <<'EOF'
+import re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+bad = []
+for skill in list((root / "global/skills").glob("*/SKILL.md")) + list((root / "template/.agents/skills").glob("*/SKILL.md")):
+    text = skill.read_text()
+    m = re.match(r"---\nname: (.+)\ndescription:(.+?)\n---\n", text, re.S)
+    if not m:
+        bad.append(f"{skill}: frontmatter must be name then description")
+    elif m.group(1).strip() != skill.parent.name:
+        bad.append(f"{skill}: name '{m.group(1)}' does not match its folder")
+for p in (root / "global/skills").rglob("*.md"):
+    for link in re.findall(r"\]\((\.\.?/[^)]+)\)", p.read_text()):
+        if not (p.parent / link).resolve().exists():
+            bad.append(f"{p}: broken link {link}")
+for p in (root / "template/.agents/skills").rglob("*.md"):
+    for link in re.findall(r"\]\(((?:\.\./|references/)[^)#]+)\)", p.read_text()):
+        if not (p.parent / link).resolve().exists():
+            bad.append(f"{p}: broken link {link}")
+print("\n".join(bad))
+sys.exit(1 if bad else 0)
+EOF
+}
+
+step "template unit tests" python3 -B -m unittest discover -s template/scripts -p '*_test.py'
+step "babysit-pr script tests" python3 -B -m unittest discover -s global/skills/babysit-pr/scripts -p '*_test.py'
+step "full-send script tests" python3 -B -m unittest discover -s global/skills/full-send/scripts -p '*_test.py'
+step "shell syntax" shell_syntax
+step "skill frontmatter and links" frontmatter
+step "scaffold test" scripts/test-scaffold
+
+exit $failed

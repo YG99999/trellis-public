@@ -1,0 +1,9 @@
+# Local state: worktree setup markers, check logs, dev data.
+.t3/
+# Plans and scratch never get committed (AGENTS.md "Plans and work artifacts").
+.plans/
+# Secrets stay local. Commit a .env.example with placeholder values instead.
+.env
+.env.*
+!.env.example
+__pycache__/

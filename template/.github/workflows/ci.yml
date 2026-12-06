@@ -1,0 +1,89 @@
+name: CI
+
+# Built for a private repo on GitHub's free 2,000 Actions minutes a month:
+# one Linux runner, shallow checkout, superseded runs cancelled, docs-only changes
+# run only the quick fence, and a hard timeout. The same scripts/check runs locally,
+# and when an agent has already run it on this exact commit (scripts/check --report),
+# the PR run skips the hosted check.
+
+on:
+  pull_request:
+    # labeled/unlabeled so adding the agent-context-increase label reruns the check.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  statuses: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AGENT_CONTEXT_INCREASE: ${{ contains(github.event.pull_request.labels.*.name, 'agent-context-increase') }}
+    steps:
+      - name: Use a local check of this commit
+        id: local
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Agents push, then report. Wait up to a minute for that report; it costs no more
+          # than the one billed minute the job already uses.
+          for _ in 1 2 3 4 5 6; do
+            state="$(gh api "repos/${{ github.repository }}/commits/$SHA/statuses" \
+              --jq '[.[] | select(.context == "local-check")][0].state // ""' 2>/dev/null || true)"
+            if [ "$state" = success ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "scripts/check --all passed locally for $SHA. Skipping the expensive hosted steps."
+              exit 0
+            fi
+            [ "$state" = failure ] && break
+            sleep 10
+          done
+          echo "No passing local check for $SHA. Running the hosted check."
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The PR merge commit (or the pushed commit) plus its first parent is all
+          # scripts/check needs to find what changed.
+          fetch-depth: 2
+
+      # stack-setup adds toolchain setup and dependency caching here, each step with
+      # `if: steps.local.outputs.skip != 'true'` (for example actions/setup-node with cache: pnpm,
+      # then the install from scripts/setup.steps).
+
+      # The local run cannot see this PR's base or labels, so the guard always runs here.
+      - name: Guard against the PR base
+        if: steps.local.outputs.skip == 'true'
+        run: CHECK_BASE="$(git rev-parse HEAD^1)" python3 scripts/guard
+
+      - name: Decide scope
+        id: scope
+        if: steps.local.outputs.skip != 'true'
+        run: |
+          # Pushes to main always get the full check. PRs with only inert changes get the fence.
+          if [ "${{ github.event_name }}" != pull_request ] || scripts/check --base HEAD^1 --needs-ci; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full=false" >> "$GITHUB_OUTPUT"
+            echo "Docs-only change: running the quick fence instead of the full check."
+          fi
+
+      - name: Check
+        if: steps.local.outputs.skip != 'true'
+        run: |
+          if [ "${{ steps.scope.outputs.full }}" = "true" ]; then
+            scripts/check --all --base HEAD^1
+          else
+            scripts/check --base HEAD^1
+          fi

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook for Bash: refuses a `sleep` of 10 seconds or more.
+
+Agents waited hours in sleep and poll loops that a background command, pr-wait or ship ends on its own.
+Reads the hook's JSON on stdin and exits 2 (Claude Code blocks the call). It looks for sleep where a
+command starts (after ;, &&, |, (, if, do, then and the like), so text that only mentions one passes, as do short
+sleeps such as waiting a second for a port.
+"""
+
+import json
+import re
+import sys
+
+SLEEP = re.compile(r"(?:^|[;&|({\n]|\b(?:do|then|else|if|while|until)\s)\s*sleep\s+((?:['\"]?\d+(?:\.\d+)?[smhd]?['\"]?\s*)+)")
+UNIT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+LIMIT = 10
+
+
+def seconds(args: str) -> float:
+    return sum(float(n) * UNIT[u] for n, u in re.findall(r"(\d+(?:\.\d+)?)([smhd]?)", args))
+
+
+def refused(command: str) -> bool:
+    return any(seconds(m.group(1)) >= LIMIT for m in SLEEP.finditer(command))
+
+
+def main() -> int:
+    payload = json.load(sys.stdin)
+    if refused(str(payload.get("tool_input", {}).get("command", ""))):
+        print(
+            f"Refused: a sleep of {LIMIT} seconds or more. Wait on the event, not a timer: run the work as a"
+            " background command and let its end wake you (ship or pr-wait for a PR, the command itself for"
+            " checks and deploys, a repo's own wait such as scripts/logs --wait). Sleeps under"
+            f" {LIMIT} seconds are fine.",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

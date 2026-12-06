@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Sets up a checkout or worktree: git hooks and the steps in scripts/setup.steps.
+# T3 Code runs this on worktree creation (t3.json). It writes markers so agents wait for it:
+#   .t3/setup-running (holds the PID)  ->  .t3/setup-done  or  .t3/setup-failed (with the error)
+#
+#   scripts/setup
+#   scripts/setup help
+set -uo pipefail
+
+case "${1:-}" in help|-h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+root="$(git rev-parse --show-toplevel)" || exit 2
+cd "$root" || exit 2
+mkdir -p .t3
+rm -f .t3/setup-done .t3/setup-failed
+echo $$ >.t3/setup-running
+log=.t3/setup.log
+: >"$log"
+
+finish() {
+  rc=$?
+  rm -f .t3/setup-running
+  if [ $rc -eq 0 ]; then
+    : >.t3/setup-done
+  else
+    { echo "setup exited with code $rc"; tail -n 40 "$log"; } >.t3/setup-failed
+    echo "setup: failed, see .t3/setup-failed" >&2
+  fi
+}
+trap finish EXIT
+
+current_hooks="$(git config core.hooksPath || true)"
+if [ -n "$current_hooks" ] && [ "$current_hooks" != scripts/hooks ]; then
+  echo "setup: core.hooksPath is already '$current_hooks'. Leaving it; the guard will report it." | tee -a "$log"
+else
+  git config core.hooksPath scripts/hooks || exit 1
+fi
+
+if [ -f scripts/setup.steps ]; then
+  while IFS= read -r cmd; do
+    case "$cmd" in ''|\#*) continue ;; esac
+    echo "setup: $cmd"
+    bash -c "$cmd" >>"$log" 2>&1 || exit 1
+  done <scripts/setup.steps
+fi
+echo "setup: done"

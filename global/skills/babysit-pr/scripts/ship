@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""ship: take a filed PR from its last commit to merged and deployed, and wake you only when it needs you.
+
+  ship <pr> [--repo owner/name] [--no-merge]
+
+Run it from the PR's own worktree, never the main checkout, as one background command. Then start
+other work or end your turn; its exit wakes you. In order, it:
+  1. pushes commits the PR lacks: `scripts/check --all` first when the repo has it, then `git push`
+     (with --force-with-lease after a rebase over a head this branch once held; it stops if the PR's
+     head is one this branch never held), then `scripts/check --report` when the repo has it
+  2. waits with pr-wait --until ready; when pr-wait says Codex has not reviewed the head, it comments
+     `@codex review` once for that head and waits again
+  3. squash-merges, pinned to the head it waited on, unless --no-merge, the PR is a draft or labelled
+     needs-founder, a review requests changes, the CI workflow did not pass on the head, the base branch
+     changed, GitHub doesn't call it mergeable (CLEAN), or the base has changed a file this PR
+     changes since it branched
+  4. deploys: when the merge commit has an executable scripts/ship-deploy, it detaches this worktree
+     at the merge commit and runs it there. Run on a merged PR, it does only this step, so a rerun
+     finishes a failed deploy
+
+Exit codes
+  0  merged (and deployed, when the repo deploys), or ready with --no-merge
+  1  it needs you: a finding, a failed check, a conflict, a moved head, a failed deploy (the last line says which)
+  2  bad input: unknown PR, another repo's PR, the wrong branch, uncommitted changes, or the main checkout
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PR_WAIT = Path(__file__).with_name("pr-wait")
+ASK_LINE = "comment `@codex review` to ask for it"
+NEEDS_FOUNDER = "needs-founder"
+FIELDS = "number,url,state,isDraft,labels,author,reviewDecision,statusCheckRollup,baseRefName,baseRefOid,headRefName,headRefOid,mergeStateStatus,mergeCommit"
+
+
+def say(message: str) -> None:
+    print(f"ship: {message}", flush=True)
+
+
+def repo_of(url: str) -> str:
+    """owner/name from a GitHub https or ssh URL."""
+    match = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?(?:/pull/\d+)?/?$", url)
+    return match.group(1).lower() if match else ""
+
+
+class Ship:
+    def __init__(self, repo: str | None, pr: str, merge: bool) -> None:
+        self.repo, self.pr, self.merge = repo, pr, merge
+
+    # Seams the tests replace.
+    def run(self, *cmd: str, stream: bool = False) -> tuple[int, str]:
+        if stream:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            lines = []
+            for line in proc.stdout:  # type: ignore[union-attr]
+                print(line, end="", flush=True)
+                lines.append(line)
+            return proc.wait(), "".join(lines)
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
+
+    def has(self, path: str) -> bool:
+        return os.path.exists(path)
+
+    def pause(self) -> None:
+        time.sleep(5)
+
+    def git(self, *args: str, fail: int = 2) -> str:
+        code, out = self.run("git", *args)
+        if code:
+            self.stop(fail, f"git {' '.join(args)} failed: {out.strip()[-300:]}")
+        return out.strip()
+
+    def gh_pr(self, *args: str) -> tuple[int, str]:
+        return self.run("gh", "pr", *args, self.pr, *(["--repo", self.repo] if self.repo else []))
+
+    def view(self, fail: int = 2) -> dict:
+        code, out = self.gh_pr("view", "--json", FIELDS)
+        if code:
+            self.stop(fail, f"can't read PR {self.pr}: {out.strip()[-300:]}")
+        return json.loads(out)
+
+    def stop(self, code: int, message: str) -> None:
+        say(message)
+        sys.exit(code)
+
+    def main(self) -> None:
+        top = self.git("rev-parse", "--show-toplevel")
+        main_checkout = self.git("worktree", "list", "--porcelain").splitlines()[0].removeprefix("worktree ")
+        if os.path.realpath(top) == os.path.realpath(main_checkout):
+            self.stop(2, "run it from the PR's own worktree: it detaches the checkout to deploy")
+        os.chdir(top)
+        pr = self.view()
+        origin = repo_of(self.git("remote", "get-url", "origin"))
+        if repo_of(pr["url"]) != origin:
+            self.stop(2, f"#{pr['number']} is in {repo_of(pr['url'])}, but this checkout's origin is {origin}")
+        if pr["state"] == "MERGED":
+            if not self.merge:
+                self.stop(0, f"#{pr['number']} is already merged")
+            self.deploy(self.merged_as(pr))  # A rerun after a failed deploy finishes it.
+        if pr["state"] != "OPEN":
+            self.stop(1, f"#{pr['number']} is {pr['state'].lower()}")
+        branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        if branch != pr["headRefName"]:
+            self.stop(2, f"this checkout is on {branch}, but #{pr['number']} is {pr['headRefName']}")
+        self.require_clean(2)
+        self.push(pr)
+        head = self.git("rev-parse", "HEAD")
+        self.wait(head, pr["author"]["login"])
+        if not self.merge:
+            self.stop(0, f"#{pr['number']} is ready on {head[:7]}; not merging (--no-merge)")
+        self.deploy(self.land(head, pr["baseRefName"]))
+
+    def require_clean(self, code: int) -> None:
+        if self.git("status", "--porcelain", "--untracked-files=no", fail=code):
+            self.stop(code, "commit or drop your changes first")
+
+    def push(self, pr: dict) -> None:
+        head = self.git("rev-parse", "HEAD")
+        checks = self.has("scripts/check")
+        remote, branch = pr["headRefOid"], pr["headRefName"]
+        if head != remote:
+            if self.run("git", "merge-base", "--is-ancestor", head, remote)[0] == 0:
+                self.stop(1, f"the PR's head {remote[:7]} has commits this checkout lacks; pull them, then run ship again")
+            fast_forward = self.run("git", "merge-base", "--is-ancestor", remote, head)[0] == 0
+            # A rewrite may replace only a head this branch itself once held, so a rebase over it was deliberate.
+            if not fast_forward and remote not in self.git("reflog", "show", "--format=%H", f"refs/heads/{branch}").split():
+                self.stop(1, f"the PR's head {remote[:7]} was never this branch's; fetch it, merge or rebase onto it, then run ship again")
+            if checks:
+                say("running scripts/check --all before the push")
+                code, out = self.run("scripts/check", "--all")
+                if code:
+                    self.stop(1, "scripts/check --all failed:\n" + "\n".join(out.strip().splitlines()[-15:]))
+            lease = [] if fast_forward else [f"--force-with-lease={branch}:{remote}"]
+            code, out = self.run("git", "push", *lease, "origin", f"HEAD:refs/heads/{branch}")
+            if code:
+                self.stop(1, f"git push failed: {out.strip()[-500:]}")
+            say(f"pushed {head[:7]}")
+        if checks:
+            code, out = self.run("scripts/check", "--report")
+            if code:
+                self.stop(1, "scripts/check --report failed:\n" + "\n".join(out.strip().splitlines()[-15:]))
+
+    def wait(self, head: str, author: str) -> None:
+        asked = False
+        while True:
+            code, out = self.run(str(PR_WAIT), self.pr, *(["--repo", self.repo] if self.repo else []), "--until", "ready", stream=True)
+            if code == 0:
+                return
+            if code == 1 and ASK_LINE in out and not asked:
+                body = f"> [!NOTE]\n> 🤖 **ship (trellis) responding on behalf of {author}**\n\n@codex review"
+                ask_code, ask_out = self.gh_pr("comment", "--body", body)
+                if ask_code:
+                    self.stop(1, f"couldn't ask Codex for a review: {ask_out.strip()[-300:]}")
+                say(f"asked Codex to review {head[:7]}")
+                asked = True
+                continue
+            self.stop(1, f"pr-wait stopped (exit {code}): it needs you (see its last line)")
+
+    def land(self, head: str, base: str) -> str:
+        for _ in range(12):  # GitHub computes mergeability after a push; UNKNOWN means not yet.
+            pr = self.view()
+            if pr["state"] == "MERGED":
+                break
+            refusal = self.refusal(pr, head, base)
+            if refusal:
+                self.stop(1, f"#{pr['number']} {refusal}; not merging")
+            if pr["mergeStateStatus"] == "CLEAN":
+                tip = self.refuse_base_overlap(head, base)
+                pr = self.view()
+                refusal = (self.refusal(pr, head, base)
+                           or (pr["baseRefOid"] != tip and f"{base} moved while ship checked it")
+                           or (pr["mergeStateStatus"] != "CLEAN" and f"merge state is now {pr['mergeStateStatus']}"))
+                if refusal:
+                    self.stop(1, f"#{pr['number']} {refusal}; not merging")
+                code, out = self.gh_pr("merge", "--squash", "--match-head-commit", head)
+                if code:
+                    self.stop(1, f"merge failed: {out.strip()[-500:]}")
+                pr = self.view(fail=1)
+                break
+            if pr["mergeStateStatus"] != "UNKNOWN":
+                self.stop(1, f"#{pr['number']} merge state is {pr['mergeStateStatus']}; not merging")
+            self.pause()
+        else:
+            self.stop(1, f"GitHub never said whether #{pr['number']} can merge")
+        commit = self.merged_as(pr)
+        say(f"merged #{pr['number']} as {commit[:7]}")
+        return commit
+
+    def refusal(self, pr: dict, head: str, base: str) -> str:
+        """Why the rest of full-send's gate that GitHub can show fails, or "" when it passes."""
+        if pr["isDraft"]:
+            return "is a draft"
+        if any(label["name"] == NEEDS_FOUNDER for label in pr["labels"]):
+            return f"is labelled {NEEDS_FOUNDER}"
+        if pr["headRefOid"] != head:
+            return f"head moved to {pr['headRefOid'][:7]}; run ship again"
+        if pr["baseRefName"] != base:
+            return f"now targets {pr['baseRefName']}, not {base}; run ship again"
+        if pr.get("reviewDecision") == "CHANGES_REQUESTED":
+            return "has a review requesting changes"
+        # A PR that deletes the workflows still needs the base's CI to pass.
+        if any(self.git("ls-tree", "--name-only", rev, ".github/workflows/") for rev in (head, f"origin/{base}")):
+            rollup = pr["statusCheckRollup"]
+            ci = {c.get("conclusion") for c in rollup if c.get("workflowName") == "CI"}
+            local = any(c.get("context") == "local-check" and c.get("state") == "SUCCESS" for c in rollup)
+            if not ci or not ci <= {"SUCCESS", "SKIPPED"} or ("SKIPPED" in ci and not local):
+                return "has no passing CI run on its head"
+        return ""
+
+    def refuse_base_overlap(self, head: str, base: str) -> str:
+        # Commits that reached the base after this branch did were never checked with it.
+        self.git("fetch", "-q", "origin", base, fail=1)
+        tip = self.git("rev-parse", f"origin/{base}", fail=1)  # read once: another worktree's fetch can move it
+        fork = self.git("merge-base", head, tip, fail=1)
+        files = lambda to: set(self.git("diff", "--name-only", "--no-renames", fork, to, fail=1).split())
+        overlap = sorted(files(head) & files(tip))
+        if overlap:
+            self.stop(1, f"{base} changed files this PR changes ({', '.join(overlap[:5])}); rebase, then run ship again")
+        return tip
+
+    def merged_as(self, pr: dict) -> str:
+        for _ in range(6):  # GitHub can say MERGED a moment before it names the commit.
+            commit = (pr.get("mergeCommit") or {}).get("oid")
+            if commit:
+                return commit
+            self.pause()
+            pr = self.view(fail=1)
+        self.stop(1, f"#{pr['number']} merged, but GitHub doesn't name its commit yet; run ship again to deploy")
+        return ""
+
+    def deploy(self, commit: str) -> None:
+        # Past the merge, every failure is exit 1: the change is merged but not live.
+        def step(*args: str) -> str:
+            code, out = self.run(*args)
+            if code:
+                self.stop(1, f"merged as {commit[:7]}, but {' '.join(args)} failed; it is not live: {out.strip()[-300:]}")
+            return out
+        step("git", "fetch", "-q", "origin")
+        if not step("git", "ls-tree", commit, "scripts/ship-deploy").startswith("100755 "):
+            self.stop(0, f"shipped {commit[:7]}; the repo has no scripts/ship-deploy, so nothing to deploy")
+        self.require_clean(1)  # A checkout keeps local edits, and the deploy must run the merged code.
+        step("git", "checkout", "-q", "--detach", commit)
+        say(f"deploying {commit[:7]} with scripts/ship-deploy")
+        if self.run("scripts/ship-deploy", stream=True)[0]:
+            self.stop(1, f"merged as {commit[:7]}, but scripts/ship-deploy failed; it is not live (fix it, then run ship again)")
+        self.stop(0, f"shipped {commit[:7]}: merged and deployed")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="ship", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("pr", help="PR number or URL")
+    parser.add_argument("--repo", help="owner/name (default: from the URL or the current checkout)")
+    parser.add_argument("--no-merge", action="store_true", help="stop once the PR is ready")
+    args = parser.parse_args()
+    Ship(args.repo, args.pr, not args.no_merge).main()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

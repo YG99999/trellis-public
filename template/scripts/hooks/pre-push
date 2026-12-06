@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs the fast check on the checkout before anything leaves the machine. It checks what is checked
+# out, so it refuses a push of a different commit. Never bypass it with --no-verify.
+root="$(git rev-parse --show-toplevel)" || exit 0
+cd "$root" || exit 0
+head="$(git rev-parse HEAD)"
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  case "$local_sha" in 0000000000000000000000000000000000000000|"") continue ;; esac
+  # An annotated tag arrives as the tag object; compare the commit it points to.
+  local_sha="$(git rev-parse -q --verify "$local_sha^{commit}" 2>/dev/null || echo "$local_sha")"
+  if [ "$local_sha" != "$head" ]; then
+    echo "pre-push: you are pushing $local_sha but $head is checked out. Check out what you push, then push again."
+    exit 1
+  fi
+done
+if ! git diff --quiet HEAD --; then
+  echo "pre-push: uncommitted changes would be checked instead of the commit you push. Commit or stash them first."
+  exit 1
+fi
+scripts/check || { echo "pre-push: scripts/check failed. Fix it before pushing."; exit 1; }

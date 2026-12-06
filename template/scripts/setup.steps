@@ -1,0 +1,5 @@
+# Commands scripts/setup runs in a new checkout or worktree, one per line, in order.
+# stack-setup adds the dependency install here (for example: pnpm install --frozen-lockfile).
+# To share dev-only secrets with worktrees, link the main checkout's env file, and only when it
+# holds sandbox credentials, never real accounts:
+#   main="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"; [ -e .env ] || [ ! -f "$main/.env" ] || ln -s "$main/.env" .env

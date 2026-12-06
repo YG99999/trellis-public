@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""sweep: delete what finished agent work left on this machine, and say how much it freed.
+
+  scripts/sweep             delete it
+  scripts/sweep --dry-run   only list it (after a git fetch)
+  scripts/sweep help
+
+- This repo's worktrees whose work is done: no commit or checkout for 2 days, no changes or untracked
+  files, nothing running in them, and their commit already on the default branch or their pushed
+  branch since deleted (merged).
+  Never the main checkout or the one you run it from. git refuses to remove anything not clean.
+- Your entries in /tmp untouched for 2 days (hidden ones, any holding a socket, and any a running
+  program has open stay), and each agent session's own folder under /tmp/claude-<uid> on the same
+  rule (sessions that ended).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STALE_S = 2 * 24 * 3600
+PAUSED = ("rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+          "BISECT_LOG")
+
+
+def git(*args: str, cwd: Path | None = None) -> str:
+    try:
+        out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    except OSError:
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def size_mb(path: Path) -> float:
+    """Disk it frees: hard links (pnpm's store) count once."""
+    total, seen = 0, set()
+    for root, _, files in os.walk(path, onerror=lambda _: None):
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            if st.st_nlink == 1 or (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_size if st.st_nlink == 1 else 0
+    return total / 1e6
+
+
+def last_use(st: os.stat_result) -> float:
+    """A file's last write or read. Not a folder's read: walking it here would count."""
+    return st.st_mtime if stat.S_ISDIR(st.st_mode) else max(st.st_mtime, st.st_atime)
+
+
+def newest(path: Path) -> float:
+    """The latest use anywhere inside, so a folder in use never looks stale. A socket (ssh-agent,
+    tmux) may be listening, and a `.git` file is a linked worktree that git must remove itself, so
+    either counts as now."""
+    latest = last_use(path.lstat())
+    if path.is_dir() and not path.is_symlink():
+        for root, dirs, files in os.walk(path, onerror=lambda _: None):
+            for name in dirs + files:
+                try:
+                    st = os.lstat(os.path.join(root, name))
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(st.st_mode) or (name == ".git" and stat.S_ISREG(st.st_mode)):
+                    return time.time()
+                latest = max(latest, last_use(st))
+    elif stat.S_ISSOCK(path.lstat().st_mode):
+        return time.time()
+    return latest
+
+
+def busy_paths() -> list[str]:
+    """Working folders, open and mapped files of running processes (Linux /proc)."""
+    found = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        for link in (proc / "cwd", proc / "exe", *(proc / "fd").glob("*")):
+            try:
+                found.append(os.readlink(link))
+            except OSError:
+                pass
+        try:
+            maps = (proc / "maps").read_bytes().splitlines()
+            named = [os.fsdecode(f[5]) for line in maps
+                     if len(f := line.split(maxsplit=5)) == 6 and f[5].startswith(b"/")]
+            found += named + [n.replace("\\012", "\n") for n in named if "\\012" in n]
+        except OSError:
+            pass
+    return found
+
+
+def in_use(path: Path, busy: list[str]) -> bool:
+    return any(b == str(path) or b.startswith(str(path) + "/") for b in busy)
+
+
+def idle(path: Path, now: float) -> bool:
+    try:
+        return now - newest(path) > STALE_S and not in_use(path, busy_paths())
+    except OSError:
+        return False
+
+
+def last_move(worktree: Path) -> float:
+    """When HEAD last moved, by the reflog's own time: git rewrites the file on housekeeping, so its
+    mtime says nothing."""
+    log = Path(git("rev-parse", "--path-format=absolute", "--git-dir", cwd=worktree)) / "logs" / "HEAD"
+    try:
+        last = log.read_text().rstrip("\n").rsplit("\n", 1)[-1]
+        return float(last.split("\t", 1)[0].split()[-2])
+    except (OSError, ValueError, IndexError):
+        return time.time()
+
+
+def settled(path: Path, busy: list[str]) -> bool:
+    """Nothing running in it, HEAD unmoved for 2 days, clean (no file hidden from status), and no git
+    operation paused."""
+    if not path.is_dir() or in_use(path, busy) or time.time() - last_move(path) < STALE_S:
+        return False
+    try:
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=path,
+                                capture_output=True, text=True)
+    except OSError:
+        return False
+    gitdir = Path(git("rev-parse", "--path-format=absolute", "--git-dir", cwd=path))
+    # Files marked assume-unchanged (lowercase tag) or skip-worktree (S) can hide edits from status.
+    tags = [line[:1] for line in git("ls-files", "-v", cwd=path).splitlines()]
+    hidden = any(t.islower() or t == "S" for t in tags)
+    paused = any((gitdir / f).exists() for f in PAUSED)
+    return not (status.returncode or status.stdout.strip() or hidden or paused)
+
+
+def done_worktrees(root: Path) -> list[Path]:
+    blocks = git("worktree", "list", "--porcelain", cwd=root).split("\n\n")
+    main_checkout = Path(blocks[0].split("\n")[0].removeprefix("worktree ")) if blocks and blocks[0] else root
+    here = Path(git("rev-parse", "--show-toplevel") or ".").resolve()
+    default = git("rev-parse", "--verify", "-q", "origin/HEAD", cwd=root)
+    busy = busy_paths()
+    found = []
+    for block in blocks[1:]:
+        fields = dict(line.split(" ", 1) if " " in line else (line, "") for line in block.split("\n") if line)
+        path = Path(fields.get("worktree", ""))
+        if not path.is_dir() or path.resolve() in (main_checkout.resolve(), here) or "locked" in fields:
+            continue
+        if not settled(path, busy):
+            continue
+        head = fields.get("HEAD", "")
+        branch = fields.get("branch", "").removeprefix("refs/heads/")
+        merged = bool(default) and subprocess.run(
+            ["git", "merge-base", "--is-ancestor", head, default], cwd=root, capture_output=True).returncode == 0
+        gone = bool(branch) and git("for-each-ref", "--format=%(upstream:track)", f"refs/heads/{branch}", cwd=root) == "[gone]"
+        if merged or gone:
+            found.append(path)
+    return found
+
+
+def stale_temp(now: float, tmp: Path = Path("/tmp")) -> list[Path]:
+    uid = os.getuid()
+    agent = tmp / f"claude-{uid}"
+    def shown(d: Path) -> list[Path]:
+        return [p for p in d.iterdir() if not p.name.startswith(".")]
+
+    candidates = [p for p in shown(tmp) if p != agent]
+    if agent.is_dir() and not agent.is_symlink():
+        candidates += [s for project in shown(agent) if project.is_dir() and not project.is_symlink()
+                       for s in shown(project)]
+    busy, found = busy_paths(), []
+    for p in candidates:
+        try:
+            if p.lstat().st_uid == uid and now - newest(p) > STALE_S and not in_use(p, busy):
+                found.append(p)
+        except OSError:
+            pass
+    return found
+
+
+def main(argv: list[str]) -> int:
+    if argv in (["help"], ["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if argv not in ([], ["--dry-run"]):
+        print(f"sweep: unknown argument {' '.join(argv)}; see scripts/sweep help")
+        return 2
+    if not Path("/proc/self/cwd").exists():
+        print("sweep: skipped, it needs Linux /proc to see what is running")
+        return 0
+    dry = argv == ["--dry-run"]
+    root = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir") or ".git").parent
+    try:
+        subprocess.run(["git", "fetch", "-q", "--prune", "--no-prune-tags"], cwd=root, capture_output=True,
+                       timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        pass
+    freed, count = 0.0, 0
+    for path in done_worktrees(root):
+        mb = size_mb(path)
+        if not dry and settled(path, busy_paths()) and not in_use(path, busy_paths()):
+            git("-c", "status.showUntrackedFiles=all", "worktree", "remove", str(path), cwd=root)
+        if dry or not path.exists():
+            print(f"worktree {path} ({mb:.0f} MB)")
+            freed, count = freed + mb, count + 1
+    for path in stale_temp(time.time()):
+        try:
+            mb = size_mb(path) if path.is_dir() and not path.is_symlink() else path.lstat().st_size / 1e6
+        except OSError:
+            continue
+        if not dry and idle(path, time.time()):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        if dry or not path.exists():
+            print(f"temp {path} ({mb:.0f} MB)")
+            freed, count = freed + mb, count + 1
+    print(f"sweep: {'would free' if dry else 'freed'} {freed:.0f} MB in {count} item(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

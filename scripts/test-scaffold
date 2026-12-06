@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Builds a repo from the template in a temp dir and checks that its fence works:
+# a clean repo passes, and each kind of weed is caught.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/trellis-scaffold.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+export GIT_AUTHOR_NAME=scaffold GIT_AUTHOR_EMAIL=scaffold@example.com
+export GIT_COMMITTER_NAME=scaffold GIT_COMMITTER_EMAIL=scaffold@example.com
+
+fail() { echo "scaffold: $*"; exit 1; }
+expect_fail() { if "$@" >/dev/null 2>&1; then fail "expected failure: $*"; fi; }
+
+"$root/new-repo.sh" "$work/app" "Scaffold App" >/dev/null
+cd "$work/app"
+git log --oneline | grep -q "trellis template" || fail "first commit missing"
+grep -q "^# Scaffold App$" AGENTS.md || fail "project name not filled in"
+[ "$(git config core.hooksPath)" = scripts/hooks ] || fail "hooks not installed"
+scripts/check --all >/dev/null || fail "a fresh repo fails its own check"
+scripts/facts >/dev/null || fail "facts fails"
+
+# A folder on no row of AGENTS.md "Areas" fails the check; its row lets it pass.
+mkdir -p src && echo "v = 1" >src/v.py
+expect_fail scripts/check --all
+git add src/v.py
+sed -i '/^| repo:/a | scaffold | `docs/reuse.md`, `docs/reuse-moved.md` | `src/` |' AGENTS.md
+python3 scripts/guard --update-budget >/dev/null
+scripts/check >/dev/null || fail "a folder on a row of Areas fails"
+git rm -q --cached src/v.py && rm -r src
+git commit -qam "docs: the scaffold's area" --no-verify
+
+git checkout -q -b weeds
+mkdir -p src
+printf 'x = 1  # type: ignore\n' >src/a.py
+expect_fail scripts/check
+printf '# reason: legacy module has no stubs\nx = 1  # type: ignore\n' >src/a.py
+scripts/check >/dev/null || fail "a suppression with a reason is rejected"
+
+echo "more" >>AGENTS.md
+expect_fail scripts/check
+git checkout -q AGENTS.md
+
+# The fence cannot be switched off from check.steps, and a broken step line fails loudly.
+echo "garden-lint | .* | true" >>scripts/check.steps
+expect_fail scripts/check
+git checkout -q scripts/check.steps
+echo "broken step line" >>scripts/check.steps
+expect_fail scripts/check
+git checkout -q scripts/check.steps
+sed -i 's|python3 scripts/guard|true|g' scripts/check
+expect_fail python3 scripts/guard
+git checkout -q scripts/check
+
+# --all uses a step's full command; the fast run uses its fast command.
+echo "probe | ^src/ | echo fast-mode >.t3/probe | echo full-mode >.t3/probe" >>scripts/check.steps
+scripts/check >/dev/null; grep -q fast-mode .t3/probe || fail "fast run did not use the fast command"
+scripts/check --all >/dev/null; grep -q full-mode .t3/probe || fail "--all did not use the full command"
+git checkout -q scripts/check.steps
+
+# A non-ASCII path is still linted.
+printf 'x = 1  # noqa\n' >"src/café.py"
+expect_fail scripts/check
+rm "src/café.py"
+
+git add -A && git commit -qm "feat: a" --no-verify
+printf 'docs\n' >docs/note.md
+git add -A && git commit -qm "docs: note" --no-verify
+if scripts/check --base HEAD^1 --needs-ci; then fail "a docs-only change asked for full CI"; fi
+git mv src/a.py docs/a.md && git commit -qm "docs: move code" --no-verify
+scripts/check --base HEAD^1 --needs-ci || fail "a code file moved into docs skipped full CI"
+# A full pass on a clean commit lets the fast check skip.
+git stash -q -u 2>/dev/null || true
+git checkout -q main
+scripts/check --all >/dev/null || fail "--all failed on main"
+scripts/check | grep -q "already passed for this commit" || fail "the fast check did not reuse the full pass"
+
+# A full pass on uncommitted work is reused once exactly that work is committed.
+git checkout -q -b reuse
+echo "x = 1" >reuse.py
+scripts/check --all >/dev/null || fail "--all failed on new work"
+git add -A && git commit -qm "feat: reuse" --no-verify
+scripts/check | grep -q "already passed for this commit" || fail "a pass before committing was not reused"
+# A docs-only commit after a full pass reruns only the fence; code changes, renames into docs, and
+# ignored-but-tracked files rerun the stack steps. The probe step records whether it ran.
+echo "probe | \\.py$ | true | echo ran >.t3/probe" >>scripts/check.steps && git commit -qam "test: probe" --no-verify
+ran_full() { rm -f .t3/probe; scripts/check --all >/dev/null || fail "--all failed: $1"; [ -f .t3/probe ]; }
+ran_full "probe baseline" || fail "the probe did not run"
+mkdir -p docs && printf "notes\n" >docs/reuse.md && git add -A && git commit -qm "docs: reuse" --no-verify
+if ran_full "docs-only"; then fail "a docs-only change reran the stack steps"; fi
+echo "docprobe | ^docs/ | true | echo {files} >.t3/docprobe" >>scripts/check.steps && git commit -qam "test: docprobe" --no-verify
+ran_full "docprobe baseline" || true
+printf "again\n" >>docs/reuse.md && git commit -qam "docs: again" --no-verify && rm -f .t3/docprobe
+ran_full "docs step" || true; [ -f .t3/docprobe ] || fail "a step covering the changed docs was skipped"
+grep -q "docs/README.md" .t3/docprobe || fail "a docs step got only the changed docs, not every matching file"
+echo "y = 2" >reuse.py && git commit -qam "feat: more" --no-verify
+ran_full "code change" || fail "a code change reused a docs-only pass"
+git mv reuse.py docs/reuse-moved.md && git commit -qm "docs: move" --no-verify || fail "could not set up the rename case"
+ran_full "rename into docs" || fail "a code file renamed into docs reused the pass"
+printf 'local.cfg\n' >>.gitignore && echo a >local.cfg && git add -f local.cfg .gitignore && git commit -qm "chore: cfg" --no-verify
+ran_full "ignored file added" || true
+echo b >local.cfg && printf "more\n" >>docs/reuse.md && git commit -qam "chore: cfg edit" --no-verify
+ran_full "ignored tracked file" || fail "a change to a tracked ignored file reused the pass"
+echo "w = 1" >hidden.py && git add hidden.py && git commit -qm "feat: hidden" --no-verify && ran_full "hidden baseline"
+git update-index --assume-unchanged hidden.py && echo "w = 2" >hidden.py && printf "x\n" >>docs/reuse.md
+ran_full "assume-unchanged" || fail "an assume-unchanged edit reused a docs-only pass"
+git update-index --no-assume-unchanged hidden.py && git commit -qam "feat: hidden edit" --no-verify
+mkdir -p src && echo "z = 1" >src/sparse.py && git add src/sparse.py && git commit -qm "feat: sparse" --no-verify \
+  || fail "could not set up the sparse case"
+git sparse-checkout set --no-cone '/*' '!/src/' >/dev/null 2>&1 && [ ! -e src/sparse.py ] || fail "sparse checkout did not apply"
+ran_full "sparse" || true
+git sparse-checkout disable >/dev/null 2>&1
+grep -q "already passed for this commit" <<<"$(scripts/check)" && fail "a pass with files left out by sparse checkout was reused"
+git checkout -q scripts/check.steps 2>/dev/null || true
+git checkout -q main
+
+# Reusing that pass must still compare against the base: big AGENTS.md growth fails on a PR.
+git checkout -q -b grow
+python3 -c "open('AGENTS.md','a').write('\\n' + 'word ' * 200 + '\\n')"
+python3 scripts/guard --update-budget >/dev/null
+git commit -qam "docs: grow" --no-verify
+scripts/check --all >/dev/null 2>&1 || true
+if GITHUB_EVENT_NAME=pull_request scripts/check --base main >/dev/null 2>&1; then fail "a reused pass skipped the budget growth check"; fi
+echo "scaffold: ok"
