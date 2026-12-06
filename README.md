@@ -11,10 +11,17 @@ You describe what you want. Agents prove the change, get it reviewed by GPT-6.2 
 watch CI, and merge it. Checks they can't skip keep the repo healthy, and a gardener
 fixes whatever keeps tripping them up.
 
-## Use it for your workflow
+## Set up Trellis for your workflow
 
-Fork this repository, then clone your fork and customize `global/instructions.md`
-and `template/` for how you work. This public copy is read-only. Make changes in your own fork.
+Fork and clone Trellis, then open the clone in your coding agent. Paste this prompt to get
+a setup that fits your tools, budget, and project.
+
+> Read `SETUP.md` and help me adapt Trellis to how I work. Start by asking what you can't
+> infer about my workflow and my first project.
+
+The [setup guide](SETUP.md) works for existing projects and new ones.
+
+This public copy is read-only. Make changes in your own fork.
 
 ## Start
 
